@@ -11,6 +11,7 @@ from ledgerlingo.calculator import calculate
 from ledgerlingo.client import CompletionCall, complete_model
 from ledgerlingo.config import Settings
 from ledgerlingo.reporting import report_result
+from ledgerlingo.tracing import TraceSession, TraceSink, TraceSinkError
 from ledgerlingo.validation import validate_query
 
 LOGGER = logging.getLogger(__name__)
@@ -46,10 +47,34 @@ async def process_question(
     client: CompletionCall = complete_model,
     *,
     debug: bool = False,
+    trace_sink: TraceSink | None = None,
 ) -> str:
     """Orchestrate one independent question and return one English response."""
+    trace = (
+        trace_sink
+        if isinstance(trace_sink, TraceSession)
+        else TraceSession(trace_sink)
+        if trace_sink is not None
+        else None
+    )
+    if trace is not None:
+        trace.emit("pipeline.started")
     try:
-        interpretation = await interpret_query(question, settings, client)
+        if trace is None:
+            interpretation = await interpret_query(question, settings, client)
+        else:
+            interpretation = await interpret_query(
+                question,
+                settings,
+                client,
+                trace_sink=trace,
+            )
+        if trace is not None:
+            trace.emit(
+                "pipeline.stage",
+                stage="interpretation",
+                outcome=interpretation.kind,
+            )
         if interpretation.kind in ("clarification", "unsupported"):
             message = (
                 interpretation.clarification
@@ -60,6 +85,8 @@ async def process_question(
                 raise InvalidModelResponseError(
                     f"The model returned an incomplete {interpretation.kind} outcome."
                 )
+            if trace is not None:
+                trace.emit("pipeline.completed", outcome=interpretation.kind)
             return message
 
         query = interpretation.query
@@ -68,12 +95,43 @@ async def process_question(
                 "The model returned an incomplete structured query."
             )
         validation = validate_query(query)
+        if trace is not None:
+            trace.emit(
+                "pipeline.stage",
+                stage="validation",
+                outcome="valid" if validation.is_valid else "invalid",
+            )
         if not validation.is_valid:
+            if trace is not None:
+                trace.emit("pipeline.completed", outcome="validation_failed")
             return PROCESSING_FAILURE_RESPONSE
 
-        return report_result(calculate(query))
+        result = calculate(query)
+        if trace is not None:
+            trace.emit("pipeline.stage", stage="calculation", outcome="completed")
+        response = report_result(result)
+        if trace is not None:
+            trace.emit("pipeline.stage", stage="reporting", outcome="completed")
+            trace.emit("pipeline.completed", outcome="reported")
+        return response
+    except TraceSinkError:
+        raise
     except AgentConfigurationError:
+        if trace is not None:
+            trace.emit("pipeline.failed", error_type="AgentConfigurationError")
         raise
     except (AgentError, RuntimeError) as error:
+        if trace is not None:
+            try:
+                trace.emit("pipeline.failed", error_type=type(error).__name__)
+            except TraceSinkError as trace_error:
+                raise trace_error from error
         _log_processing_failure(error, debug)
         return PROCESSING_FAILURE_RESPONSE
+    except Exception as error:
+        if trace is not None:
+            try:
+                trace.emit("pipeline.failed", error_type=type(error).__name__)
+            except TraceSinkError as trace_error:
+                raise trace_error from error
+        raise

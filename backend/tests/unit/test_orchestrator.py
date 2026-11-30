@@ -18,6 +18,7 @@ from ledgerlingo.models import (
     StructuredQuery,
 )
 from ledgerlingo.orchestrator import process_question
+from ledgerlingo.tracing import TraceSession
 
 
 def test_process_question_runs_pipeline_in_order(
@@ -65,6 +66,63 @@ def test_process_question_runs_pipeline_in_order(
 
     assert answer == "The result is 68."
     assert events == ["interpret", "validate", "calculate", "report"]
+
+
+def test_process_question_emits_ordered_trace_for_agent_and_pipeline_stages(
+    valid_structured_query: StructuredQuery,
+) -> None:
+    query = valid_structured_query
+    trace_events = []
+
+    async def interpret(*args, trace_sink):
+        trace_sink.emit("model.request", turn=1, model_name="test-model")
+        return QueryInterpretation(kind="query", query=query)
+
+    with (
+        patch(
+            "ledgerlingo.orchestrator.interpret_query",
+            new=AsyncMock(side_effect=interpret),
+        ),
+        patch(
+            "ledgerlingo.orchestrator.validate_query",
+            return_value=QueryValidation(is_valid=True),
+        ),
+        patch(
+            "ledgerlingo.orchestrator.calculate",
+            return_value=FinancialResult(amount=Decimal("68")),
+        ),
+        patch(
+            "ledgerlingo.orchestrator.report_result",
+            return_value="The result is 68.",
+        ),
+    ):
+        answer = asyncio.run(
+            process_question(
+                "What was revenue in 2024?",
+                SimpleNamespace(model_name="test-model"),
+                Mock(),
+                trace_sink=TraceSession(trace_events.append),
+            )
+        )
+
+    assert answer == "The result is 68."
+    assert [event.name for event in trace_events] == [
+        "pipeline.started",
+        "model.request",
+        "pipeline.stage",
+        "pipeline.stage",
+        "pipeline.stage",
+        "pipeline.stage",
+        "pipeline.completed",
+    ]
+    assert [event.sequence for event in trace_events] == list(range(1, 8))
+    assert len({event.run_id for event in trace_events}) == 1
+    assert [event.data.get("stage") for event in trace_events if event.name == "pipeline.stage"] == [
+        "interpretation",
+        "validation",
+        "calculation",
+        "reporting",
+    ]
 
 
 def test_process_question_returns_clarification_without_downstream_calls() -> None:

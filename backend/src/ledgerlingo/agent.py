@@ -14,12 +14,13 @@ from openai.types.chat import (
     ChatCompletionMessageParam,
     ChatCompletionToolParam,
 )
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from ledgerlingo.client import CompletionCall, complete_model
 from ledgerlingo.config import Settings
 from ledgerlingo.discovery_tools import create_discovery_tools
 from ledgerlingo.models import QueryInterpretation
+from ledgerlingo.tracing import AgentTrace, TraceSink, TraceSinkError
 
 DEFAULT_SYSTEM_PROMPT = (
     "Answer the user's question in English. "
@@ -82,6 +83,8 @@ async def interpret_query(
     settings: Settings,
     client: CompletionCall = complete_model,
     tools: Sequence[FunctionTool] | None = None,
+    *,
+    trace_sink: TraceSink | None = None,
 ) -> QueryInterpretation:
     """Return a structured query or a clarification for one question."""
     discovery_tools = tuple(tools) if tools is not None else create_discovery_tools()
@@ -91,6 +94,7 @@ async def interpret_query(
         client,
         discovery_tools,
         system_prompt=QUERY_INTERPRETATION_SYSTEM_PROMPT,
+        trace_sink=trace_sink,
     )
     try:
         return QueryInterpretation.model_validate(json.loads(content))
@@ -105,6 +109,8 @@ async def answer_question(
     settings: Settings,
     client: CompletionCall = complete_model,
     tools: Sequence[FunctionTool] = (),
+    *,
+    trace_sink: TraceSink | None = None,
 ) -> str:
     """Return one English result for an independent MVP invocation."""
     try:
@@ -114,7 +120,10 @@ async def answer_question(
             client,
             tools,
             system_prompt=DEFAULT_SYSTEM_PROMPT,
+            trace_sink=trace_sink,
         )
+    except TraceSinkError:
+        raise
     except AgentConfigurationError:
         raise
     except (AgentError, RuntimeError):
@@ -129,8 +138,9 @@ async def run_agent(
     *,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     max_tool_calls: int = 5,
+    trace_sink: TraceSink | None = None,
 ) -> str:
-    """Run a bounded model/tool loop and return its final text."""
+    """Run a bounded model/tool loop and optionally emit its execution trace."""
     if not question.strip():
         raise AgentConfigurationError("The question must not be empty.")
     if max_tool_calls < 0:
@@ -177,26 +187,80 @@ async def run_agent(
         for tool in tools
     }
 
+    advertised_tools: list[ChatCompletionToolParam] = [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.params_json_schema,
+                "strict": tool.strict_json_schema,
+            },
+        }
+        for tool in tools
+    ]
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": question},
     ]
+    trace = (
+        AgentTrace(
+            trace_sink,
+            model_name=settings.model_name,
+            system_prompt=system_prompt,
+            tool_schemas=[dict(tool) for tool in advertised_tools],
+            tool_choice="auto" if tools else None,
+        )
+        if trace_sink is not None
+        else None
+    )
+    try:
+        return await _run_agent_loop(
+            settings=settings,
+            client=client,
+            tools=tools,
+            tools_by_name=tools_by_name,
+            advertised_tools=advertised_tools,
+            validators=validators,
+            tool_models=tool_models,
+            messages=messages,
+            max_tool_calls=max_tool_calls,
+            trace=trace,
+        )
+    except TraceSinkError:
+        raise
+    except Exception as error:
+        if trace is not None:
+            try:
+                trace.failed(error)
+            except TraceSinkError as trace_error:
+                raise trace_error from error
+        raise
+
+
+async def _run_agent_loop(
+    *,
+    settings: Settings,
+    client: CompletionCall,
+    tools: Sequence[FunctionTool],
+    tools_by_name: dict[str, FunctionTool],
+    advertised_tools: list[ChatCompletionToolParam],
+    validators: dict[str, Draft202012Validator],
+    tool_models: dict[str, type[BaseModel]],
+    messages: list[ChatCompletionMessageParam],
+    max_tool_calls: int,
+    trace: AgentTrace | None,
+) -> str:
     calls_used = 0
 
-    for turn in range(max_tool_calls + 1):
+    for turn_index in range(max_tool_calls + 1):
+        tool_choice = "auto" if tools else None
+        trace_turn = (
+            trace.model_request(messages, advertised_tools or None, tool_choice)
+            if trace is not None
+            else turn_index + 1
+        )
         if tools:
-            advertised_tools: list[ChatCompletionToolParam] = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.params_json_schema,
-                        "strict": tool.strict_json_schema,
-                    },
-                }
-                for tool in tools
-            ]
             completion = await client(
                 settings,
                 messages=messages,
@@ -212,6 +276,9 @@ async def run_agent(
         message = getattr(choices[0], "message", None)
         if message is None:
             raise InvalidModelResponseError("The model response contained no message.")
+
+        if trace is not None:
+            trace.model_response(trace_turn, completion, message)
 
         tool_calls = getattr(message, "tool_calls", None) or []
         if tool_calls:
@@ -233,7 +300,7 @@ async def run_agent(
                     )
                 assistant_message["content"] = content
 
-            validated_calls: list[tuple[str, str, str]] = []
+            validated_calls: list[tuple[str, str, str, dict[str, object]]] = []
             serialized_calls: list[ChatCompletionMessageFunctionToolCallParam] = []
             for call in tool_calls:
                 call_id = getattr(call, "id", None)
@@ -280,7 +347,7 @@ async def run_agent(
                         f"The model arguments for tool '{name}' are invalid."
                     ) from None
 
-                validated_calls.append((call_id, name, arguments_json))
+                validated_calls.append((call_id, name, arguments_json, arguments))
                 serialized_calls.append(
                     {
                         "id": call_id,
@@ -293,27 +360,43 @@ async def run_agent(
             messages.append(assistant_message)
             calls_used += len(validated_calls)
 
-            for call_id, name, arguments_json in validated_calls:
+            for call_id, name, arguments_json, arguments in validated_calls:
                 tool = tools_by_name[name]
-                context = ToolContext(
-                    context=None,
-                    tool_name=name,
-                    tool_call_id=call_id,
-                    tool_arguments=arguments_json,
+                started_at = (
+                    trace.tool_started(
+                        trace_turn,
+                        name=name,
+                        call_id=call_id,
+                        arguments=arguments,
+                    )
+                    if trace is not None
+                    else None
                 )
-                output = await tool.on_invoke_tool(context, arguments_json)
-                if isinstance(output, ToolOutputText):
-                    output = output.text
                 try:
+                    context = ToolContext(
+                        context=None,
+                        tool_name=name,
+                        tool_call_id=call_id,
+                        tool_arguments=arguments_json,
+                    )
+                    output = await tool.on_invoke_tool(context, arguments_json)
+                    if isinstance(output, ToolOutputText):
+                        output = output.text
                     result = (
                         output
                         if isinstance(output, str)
                         else json.dumps(output, ensure_ascii=False)
                     )
-                except (TypeError, ValueError) as error:
-                    raise InvalidToolResultError(
-                        f"Tool '{name}' returned a value that is not JSON serializable."
-                    ) from error
+                except Exception as error:
+                    if trace is not None and started_at is not None:
+                        trace.tool_failed(
+                            trace_turn,
+                            name=name,
+                            call_id=call_id,
+                            error=error,
+                            started_at=started_at,
+                        )
+                    raise
                 messages.append(
                     {
                         "role": "tool",
@@ -321,7 +404,15 @@ async def run_agent(
                         "content": result,
                     }
                 )
-            if turn == max_tool_calls:
+                if trace is not None and started_at is not None:
+                    trace.tool_completed(
+                        trace_turn,
+                        name=name,
+                        call_id=call_id,
+                        result=result,
+                        started_at=started_at,
+                    )
+            if turn_index == max_tool_calls:
                 raise AgentLoopLimitError(
                     "The model did not return a final response before "
                     "the tool call limit."
@@ -330,6 +421,8 @@ async def run_agent(
 
         content = getattr(message, "content", None)
         if isinstance(content, str) and content.strip():
+            if trace is not None:
+                trace.completed(trace_turn, content)
             return content
         raise InvalidModelResponseError(
             "The model response contained neither text nor tool calls."

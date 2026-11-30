@@ -45,6 +45,29 @@ uv run --locked ledgerlingo interpret --debug "What was gross profit for ACME in
 
 Tracebacks can contain provider or connection details; redact them before sharing.
 
+### Agent trace (opt-in)
+
+Use `--trace` to inspect the agent's ordered model turns and tool activity. The normal answer or interpretation JSON remains on stdout; the readable trace is written to stderr:
+
+```bash
+uv run --locked ledgerlingo --trace "What was gross profit for ACME in Q1 2024?"
+uv run --locked ledgerlingo interpret "What was gross profit for ACME in Q1 2024?" --trace
+```
+
+To also save structured JSON Lines, pass `--trace-file PATH` together with `--trace`:
+
+```bash
+uv run --locked ledgerlingo --trace --trace-file ./traces/agent-run.jsonl "What was gross profit for ACME in Q1 2024?"
+```
+
+The trace is still written to stderr, and each JSONL record represents one event. The parent directory must already exist, and the CLI refuses to overwrite an existing trace file. Tracing is disabled unless requested.
+
+Agent events include the actual model-visible messages and tool schemas, assistant responses, tool names/arguments/results, available provider reasoning summaries, timings, and failures. SHA-256 fingerprints identify the system prompt, tool schemas, and configured model/request configuration without replacing the readable model name. Each model request is one turn; tool calls are counted by the name returned by the model, including calls that later fail validation or execution. Per-response token usage is included when supplied, with run totals and turn/tool counters in the final agent event. Missing token usage is shown as unavailable, not zero.
+
+Provider APIs do not expose complete hidden chain-of-thought through this trace. A reasoning summary is shown only when the configured provider response supplies one; otherwise its status is `unavailable`. The normal pipeline adds only concise interpretation, validation, calculation, reporting, and outcome markers.
+
+Treat stderr captures and trace files as sensitive: model-visible messages and tool observations can contain the question and business data, and provider-supplied summaries or error details may also be present. Trace output is not automatically redacted. Do not share or retain it outside approved handling practices.
+
 The current validator is a stub that always returns valid, and the calculator is a stub that always returns `68`. These results are demonstrative and are not calculated from journal entries. The interpreter can use the logical catalog, normalized calendar, and bounded read-only dimension-member lookups, but it does not retrieve journal entries or calculation results. Clarification, unsupported, and safe processing-failure outcomes are returned without waiting for another input. The validator is not exposed as an agent tool.
 
 The lower-level agent loop can still dispatch explicit `@function_tool`-decorated functions, validates their arguments, and bounds tool iterations. Runner-managed approvals, guardrails, dynamic enablement, tool timeouts, and deferred loading are not supported.

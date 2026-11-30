@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -8,6 +9,20 @@ from ledgerlingo.calendar import ResolvedPeriod
 from ledgerlingo.config import SettingsError
 from ledgerlingo.dimension_lookup import DimensionLookupError
 from ledgerlingo.models import QueryInterpretation, StructuredQuery
+from ledgerlingo.tracing import TraceEvent
+
+
+def _emit_trace(trace_sink) -> None:
+    trace_sink(
+        TraceEvent(
+            name="agent.started",
+            run_id="test-run",
+            sequence=1,
+            turn=None,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            data={"model_name": "test-model"},
+        )
+    )
 
 
 def test_main_runs_question_invokes_core_once_and_prints_one_response(
@@ -73,6 +88,113 @@ def test_main_accepts_debug_flag_and_passes_it_to_orchestrator(
         settings,
         debug=True,
     )
+
+
+def test_main_trace_keeps_answer_on_stdout_and_emits_trace_to_stderr(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = object()
+
+    async def traced_process(
+        question: str,
+        received_settings: object,
+        *,
+        debug: bool,
+        trace_sink,
+    ) -> str:
+        assert question == "What is gross profit?"
+        assert received_settings is settings
+        assert debug is False
+        _emit_trace(trace_sink)
+        return "The result is 42."
+
+    with (
+        patch("ledgerlingo.cli.load_settings", return_value=settings),
+        patch("ledgerlingo.cli.process_question", side_effect=traced_process),
+    ):
+        exit_code = main(["What is gross profit?", "--trace"])
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.out == "The result is 42.\n"
+    assert "agent.started" in captured.err
+
+
+def test_interpret_trace_keeps_json_on_stdout_and_emits_trace_to_stderr(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = object()
+    interpretation = QueryInterpretation(kind="clarification", clarification="Which period?")
+
+    async def traced_interpretation(
+        question: str,
+        received_settings: object,
+        *,
+        trace_sink,
+    ) -> QueryInterpretation:
+        assert question == "What was gross profit?"
+        assert received_settings is settings
+        _emit_trace(trace_sink)
+        return interpretation
+
+    with (
+        patch("ledgerlingo.cli.load_settings", return_value=settings),
+        patch("ledgerlingo.cli.interpret_query", side_effect=traced_interpretation),
+    ):
+        exit_code = main(["interpret", "What was gross profit?", "--trace"])
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.out == interpretation.model_dump_json(indent=2) + "\n"
+    assert "agent.started" in captured.err
+
+
+def test_trace_file_is_created_exclusively_and_receives_events(
+    tmp_path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = object()
+    trace_file = tmp_path / "agent-trace.jsonl"
+
+    async def traced_process(
+        question: str,
+        received_settings: object,
+        *,
+        debug: bool,
+        trace_sink,
+    ) -> str:
+        _emit_trace(trace_sink)
+        return "The result is 42."
+
+    with (
+        patch("ledgerlingo.cli.load_settings", return_value=settings),
+        patch("ledgerlingo.cli.process_question", side_effect=traced_process),
+    ):
+        exit_code = main(
+            [
+                "What is gross profit?",
+                "--trace",
+                "--trace-file",
+                str(trace_file),
+            ]
+        )
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.out == "The result is 42.\n"
+    assert "agent.started" in captured.err
+    assert "agent.started" in trace_file.read_text(encoding="utf-8")
+
+    with pytest.raises(SystemExit) as error:
+        main(
+            [
+                "What is gross profit?",
+                "--trace",
+                "--trace-file",
+                str(trace_file),
+            ]
+        )
+    assert error.value.code == 2
 
 
 def test_main_reports_settings_failure_without_running_core(

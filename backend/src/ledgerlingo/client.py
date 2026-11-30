@@ -9,6 +9,25 @@ from ledgerlingo.config import Settings
 
 CompletionCall = Callable[..., Awaitable[ModelResponse]]
 
+
+def model_response_trace_metadata(
+    completion: object,
+    message: object,
+) -> dict[str, int | str | None]:
+    usage = getattr(completion, "usage", None)
+    input_tokens = getattr(usage, "prompt_tokens", None)
+    output_tokens = getattr(usage, "completion_tokens", None)
+    summary = getattr(message, "reasoning_summary", None)
+
+    return {
+        "input_tokens": input_tokens if isinstance(input_tokens, int) else None,
+        "output_tokens": output_tokens if isinstance(output_tokens, int) else None,
+        "reasoning_summary": summary.strip()
+        if isinstance(summary, str) and summary.strip()
+        else None,
+    }
+
+
 class ModelProviderError(RuntimeError):
     """Raised when the configured model provider cannot complete a request."""
 
