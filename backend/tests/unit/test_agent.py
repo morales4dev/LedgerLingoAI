@@ -14,6 +14,7 @@ from ledgerlingo.agent import (
     InvalidModelResponseError,
     run_agent,
 )
+from ledgerlingo.tracing import TraceEvent
 
 
 def _tool_call(
@@ -220,3 +221,129 @@ def test_run_agent_enforces_tool_call_limit() -> None:
                 client, tools=(lookup,), max_tool_calls=1,
             )
         )
+
+
+def test_run_agent_answers_after_using_full_tool_budget() -> None:
+    client = _model_client(
+        _response(tool_calls=tuple(_tool_call(call_id=f"call-{i}") for i in range(2))),
+        _response(tool_calls=tuple(_tool_call(call_id=f"call-{i}") for i in range(2, 5))),
+        _response("Final answer"),
+    )
+
+    answer = asyncio.run(
+        run_agent(
+            "Question?", SimpleNamespace(model_name="test-model"), client,
+            tools=(lookup,), max_tool_calls=5, max_model_turns=3,
+        )
+    )
+
+    assert answer == "Final answer"
+    assert client.await_count == 3
+    tool_messages = [
+        message for message in client.call_args_list[-1].kwargs["messages"]
+        if message["role"] == "tool"
+    ]
+    assert [message["tool_call_id"] for message in tool_messages] == [
+        f"call-{i}" for i in range(5)
+    ]
+
+
+def test_run_agent_executes_final_turn_tools_without_an_extra_model_request() -> None:
+    handler = Mock()
+
+    @function_tool
+    async def tracked(key: str) -> str:
+        """Track calls."""
+        handler(key)
+        return "ok"
+
+    client = _model_client(
+        *(
+            _response(tool_calls=(_tool_call(call_id=f"call-{i}", name="tracked"),))
+            for i in range(3)
+        ),
+        _response("Unexpected fourth turn"),
+    )
+    events: list[TraceEvent] = []
+
+    with pytest.raises(AgentLoopLimitError, match="model turn limit"):
+        asyncio.run(
+            run_agent(
+                "Question?", SimpleNamespace(model_name="test-model"), client,
+                tools=(tracked,), max_tool_calls=5, max_model_turns=3,
+                trace_sink=events.append,
+            )
+        )
+
+    assert client.await_count == 3
+    assert handler.call_count == 3
+    assert [event.name for event in events][-2:] == ["tool.completed", "agent.failed"]
+    assert events[-1].data["model_turns"] == 3
+    assert events[-1].data["tool_calls"] == 3
+
+
+def test_run_agent_rejects_entire_batch_above_remaining_tool_budget() -> None:
+    handler = Mock()
+
+    @function_tool
+    async def tracked(key: str) -> str:
+        """Track calls."""
+        handler(key)
+        return "ok"
+
+    client = _model_client(
+        _response(tool_calls=(_tool_call(name="tracked"),)),
+        _response(tool_calls=(
+            _tool_call(call_id="call-2", name="tracked"),
+            _tool_call(call_id="call-3", name="tracked"),
+        )),
+    )
+
+    with pytest.raises(AgentLoopLimitError, match="tool call limit"):
+        asyncio.run(
+            run_agent(
+                "Question?", SimpleNamespace(model_name="test-model"), client,
+                tools=(tracked,), max_tool_calls=2, max_model_turns=3,
+            )
+        )
+
+    assert client.await_count == 2
+    assert handler.call_count == 1
+
+
+@pytest.mark.parametrize("request_tool", [False, True])
+def test_run_agent_allows_model_turn_with_zero_tool_budget(request_tool: bool) -> None:
+    client = _model_client(
+        _response(tool_calls=(_tool_call(),)) if request_tool else _response("Answer")
+    )
+    coroutine = run_agent(
+        "Question?", SimpleNamespace(model_name="test-model"), client,
+        tools=(lookup,), max_tool_calls=0, max_model_turns=1,
+    )
+
+    if request_tool:
+        with pytest.raises(AgentLoopLimitError, match="tool call limit"):
+            asyncio.run(coroutine)
+    else:
+        assert asyncio.run(coroutine) == "Answer"
+    client.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("max_model_turns", "max_tool_calls", "message"),
+    [(0, 5, "model turn"), (-1, 5, "model turn"), (1, -1, "tool-call")],
+)
+def test_run_agent_rejects_invalid_limits_before_request(
+    max_model_turns: int, max_tool_calls: int, message: str,
+) -> None:
+    client = _model_client()
+
+    with pytest.raises(AgentConfigurationError, match=message):
+        asyncio.run(
+            run_agent(
+                "Question?", SimpleNamespace(model_name="test-model"), client,
+                max_tool_calls=max_tool_calls, max_model_turns=max_model_turns,
+            )
+        )
+
+    client.assert_not_awaited()

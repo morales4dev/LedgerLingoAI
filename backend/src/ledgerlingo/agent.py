@@ -138,6 +138,7 @@ async def run_agent(
     *,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     max_tool_calls: int = 5,
+    max_model_turns: int = 6,
     trace_sink: TraceSink | None = None,
 ) -> str:
     """Run a bounded model/tool loop and optionally emit its execution trace."""
@@ -145,6 +146,8 @@ async def run_agent(
         raise AgentConfigurationError("The question must not be empty.")
     if max_tool_calls < 0:
         raise AgentConfigurationError("The tool-call limit must not be negative.")
+    if max_model_turns < 1:
+        raise AgentConfigurationError("The model turn limit must be at least one.")
 
     tools_by_name = {tool.name: tool for tool in tools}
     if len(tools_by_name) != len(tools):
@@ -225,6 +228,7 @@ async def run_agent(
             tool_models=tool_models,
             messages=messages,
             max_tool_calls=max_tool_calls,
+            max_model_turns=max_model_turns,
             trace=trace,
         )
     except TraceSinkError:
@@ -249,11 +253,12 @@ async def _run_agent_loop(
     tool_models: dict[str, type[BaseModel]],
     messages: list[ChatCompletionMessageParam],
     max_tool_calls: int,
+    max_model_turns: int,
     trace: AgentTrace | None,
 ) -> str:
     calls_used = 0
 
-    for turn_index in range(max_tool_calls + 1):
+    for turn_index in range(max_model_turns):
         tool_choice = "auto" if tools else None
         trace_turn = (
             trace.model_request(messages, advertised_tools or None, tool_choice)
@@ -412,11 +417,6 @@ async def _run_agent_loop(
                         result=result,
                         started_at=started_at,
                     )
-            if turn_index == max_tool_calls:
-                raise AgentLoopLimitError(
-                    "The model did not return a final response before "
-                    "the tool call limit."
-                )
             continue
 
         content = getattr(message, "content", None)
@@ -429,5 +429,5 @@ async def _run_agent_loop(
         )
 
     raise AgentLoopLimitError(
-        "The model did not return a final response before the tool call limit."
+        "The model did not return a final response before the model turn limit."
     )

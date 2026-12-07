@@ -72,6 +72,8 @@ The current validator is a stub that always returns valid, and the calculator is
 
 The lower-level agent loop can still dispatch explicit `@function_tool`-decorated functions, validates their arguments, and bounds tool iterations. Runner-managed approvals, guardrails, dynamic enablement, tool timeouts, and deferred loading are not supported.
 
+`run_agent` accepts independent limits: `max_model_turns` defaults to 6 model requests, and `max_tool_calls` defaults to 5 calls in total across those turns. Both are keyword arguments to the lower-level API, not CLI options. After the tool-call budget is exhausted, a remaining model turn can still return a final answer; a further tool request is rejected. A valid tool batch on the final model turn is executed, but if no turn remains for a final answer, the agent raises `AgentLoopLimitError` without making another model request. Such tools can have side effects even though the run fails.
+
 ## Test
 
 From this directory:
