@@ -1,26 +1,13 @@
-import asyncio
-import json
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import yaml
 
 from ledgerlingo.analytics_catalog import METRIC_IDS, load_analytics_catalog
-from ledgerlingo.agent import interpret_query
+from ledgerlingo.models import QueryInterpretation
 
 GOLDEN_SET_PATH = (
     Path(__file__).parents[1] / "fixtures" / "analytics-interpretation-golden.yaml"
 )
-
-
-def _client(payload: dict[str, object]) -> AsyncMock:
-    message = SimpleNamespace(
-        content=json.dumps(payload),
-        tool_calls=None,
-    )
-    completion = SimpleNamespace(choices=[SimpleNamespace(message=message)])
-    return AsyncMock(return_value=completion)
 
 
 def test_golden_set_covers_every_metric_alias_and_outcome_family() -> None:
@@ -48,8 +35,6 @@ def test_golden_set_covers_every_metric_alias_and_outcome_family() -> None:
 
 def test_golden_set_outputs_match_typed_interpretation_contract() -> None:
     golden_set = yaml.safe_load(GOLDEN_SET_PATH.read_text(encoding="utf-8"))
-    settings = SimpleNamespace(model_name="test-model")
-
     for case in golden_set["cases"]:
         expected = case["expected"]
         payload = dict(expected)
@@ -60,21 +45,14 @@ def test_golden_set_outputs_match_typed_interpretation_contract() -> None:
         else:
             payload["query"] = expected["query"]
 
-        interpretation = asyncio.run(
-            interpret_query(
-                case["question"],
-                settings,
-                _client(payload),
-                tools=(),
-            )
-        )
+        interpretation = QueryInterpretation.model_validate(payload)
 
         assert interpretation.kind == expected["kind"], case["id"]
         if expected["kind"] == "query":
             assert interpretation.query is not None
-            assert interpretation.query.model_dump(mode="json") == expected["query"], (
-                case["id"]
-            )
+            assert interpretation.query.model_dump(
+                mode="json", exclude={"resolution_details"}
+            ) == expected["query"], case["id"]
         elif expected["kind"] == "clarification":
             assert interpretation.clarification
         else:

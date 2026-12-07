@@ -10,6 +10,8 @@ DATABASE_URL_ENV = "LEDGERLINGO_READONLY_DATABASE_URL"
 MAX_MEMBER_RESULTS = 10
 COMPANY_CARDINALITY_LIMIT = 2
 
+CODE_DIMENSIONS = frozenset({"company_code", "cost_center", "profit_center", "tax_code"})
+
 _DIMENSION_COLUMNS = {
     "company_code": ("journal_entry_header", "company_code"),
     "fiscal_year": ("journal_entry_header", "fiscal_year"),
@@ -136,6 +138,14 @@ class DimensionMemberLookup:
         term = search_term.strip()
         if not term:
             raise DimensionLookupError("A non-empty dimension search term is required.")
+        if dimension_id in CODE_DIMENSIONS:
+            escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            query = (
+                f"SELECT member FROM (SELECT DISTINCT {column}::text AS member "
+                f"FROM core.{table} WHERE {column}::text ILIKE %s ESCAPE E'\\\\') "
+                "AS members ORDER BY (lower(member) = lower(%s)) DESC, member LIMIT %s"
+            )
+            return self._execute(query, (f"%{escaped}%", term, MAX_MEMBER_RESULTS))
         query = (
             f"SELECT DISTINCT {column}::text FROM core.{table} "
             f"WHERE {column}::text ILIKE %s ORDER BY 1 LIMIT %s"

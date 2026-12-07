@@ -74,9 +74,9 @@ def test_search_uses_allowlisted_column_and_parameterized_bounded_term() -> None
     assert resolution.status == "resolved"
     assert resolution.member == "ACME"
     query, params = statements[0]
-    assert "company_code::text FROM core.journal_entry_header" in query
+    assert "company_code::text AS member FROM core.journal_entry_header" in query
     assert "ILIKE %s" in query
-    assert params == ("%ACME%", 10)
+    assert params == ("%ACME%", "ACME", 10)
 
 
 @pytest.mark.parametrize(
@@ -95,6 +95,58 @@ def test_resolve_dimension_member_handles_ambiguous_and_missing_matches(
     resolution = lookup.resolve_dimension_member("cost_center", "North")
 
     assert resolution.status == expected_status
+
+
+@pytest.mark.parametrize(
+    "dimension_id", ["company_code", "cost_center", "profit_center", "tax_code"]
+)
+def test_code_lookup_prefers_exact_and_accepts_unique_partial(
+    dimension_id: str,
+) -> None:
+    exact = build_lookup([("CC1000",), ("CC10001",)], [])
+    partial = build_lookup([("CC1000",)], [])
+
+    assert exact.resolve_dimension_member(dimension_id, "cc1000").member == "CC1000"
+    assert partial.resolve_dimension_member(dimension_id, "1000").member == "CC1000"
+
+
+@pytest.mark.parametrize(
+    "dimension_id", ["company_code", "cost_center", "profit_center", "tax_code"]
+)
+@pytest.mark.parametrize(
+    ("rows", "status"),
+    [([("CC1000",), ("CC1001",)], "ambiguous"), ([], "missing")],
+)
+def test_code_lookup_clarifies_nonunique_or_missing(
+    dimension_id: str, rows: list[tuple[object, ...]], status: str
+) -> None:
+    result = build_lookup(rows, []).resolve_dimension_member(dimension_id, "100")
+
+    assert result.status == status
+    assert result.member is None
+
+
+def test_code_search_treats_wildcards_as_literal_characters() -> None:
+    statements: list[tuple[str, tuple[object, ...]]] = []
+    lookup = build_lookup([], statements)
+
+    lookup.resolve_dimension_member("cost_center", r"CC_10%\\")
+
+    query, params = statements[0]
+    assert "ESCAPE" in query
+    assert params[0] == r"%CC\_10\%\\\\%"
+
+
+def test_bounded_code_search_prioritizes_exact_match_before_limit() -> None:
+    statements: list[tuple[str, tuple[object, ...]]] = []
+    lookup = build_lookup([("CC1000",)], statements)
+
+    result = lookup.resolve_dimension_member("cost_center", "CC1000")
+
+    query, params = statements[0]
+    assert result.member == "CC1000"
+    assert "ORDER BY" in query and "lower(" in query
+    assert params[-2:] == ("CC1000", 10)
 
 
 def test_unknown_dimension_is_rejected_before_database_access() -> None:

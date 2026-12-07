@@ -5,6 +5,31 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ledgerlingo.analytics_catalog import APPROVED_DIMENSION_IDS, METRIC_IDS
 from ledgerlingo.calendar import ResolvedPeriod
+from ledgerlingo.dimension_lookup import CODE_DIMENSIONS
+
+
+class CodeResolutionDetail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    member: str = Field(min_length=1)
+    match_type: Literal["exact", "partial", "sole_company"]
+    search_term: str | None = None
+
+    @model_validator(mode="after")
+    def validate_match(self) -> "CodeResolutionDetail":
+        if self.match_type == "sole_company":
+            if self.search_term is not None:
+                raise ValueError("A sole-company default has no search term.")
+            return self
+        if self.search_term is None or not self.search_term.strip():
+            raise ValueError("A code match requires a search term.")
+        term = self.search_term.strip().casefold()
+        member = self.member.casefold()
+        if self.match_type == "exact" and term != member:
+            raise ValueError("Exact match evidence must match the member.")
+        if self.match_type == "partial" and (term == member or term not in member):
+            raise ValueError("Partial match evidence must be part of the member.")
+        return self
 
 
 class StructuredQuery(BaseModel):
@@ -15,6 +40,7 @@ class StructuredQuery(BaseModel):
     group_by: list[str] = Field(default_factory=list)
     filters: dict[str, str] = Field(default_factory=dict, validate_default=True)
     time_grain: Literal["month", "quarter", "year"] | None = None
+    resolution_details: dict[str, CodeResolutionDetail] = Field(default_factory=dict)
 
     @field_validator("metrics")
     @classmethod
@@ -51,6 +77,15 @@ class StructuredQuery(BaseModel):
         if "company_code" not in values:
             raise ValueError("A query requires a resolved company_code filter.")
         return values
+
+    @model_validator(mode="after")
+    def validate_resolution_details(self) -> "StructuredQuery":
+        for dimension, detail in self.resolution_details.items():
+            if dimension not in CODE_DIMENSIONS or self.filters.get(dimension) != detail.member:
+                raise ValueError("Resolution evidence must match a code filter.")
+            if detail.match_type == "sole_company" and dimension != "company_code":
+                raise ValueError("Only company can use the sole-company default.")
+        return self
 
 
 class QueryInterpretation(BaseModel):

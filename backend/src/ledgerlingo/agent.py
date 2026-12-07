@@ -19,7 +19,8 @@ from pydantic import BaseModel, ValidationError
 from ledgerlingo.client import CompletionCall, complete_model
 from ledgerlingo.config import Settings
 from ledgerlingo.discovery_tools import create_discovery_tools
-from ledgerlingo.models import QueryInterpretation
+from ledgerlingo.dimension_lookup import CODE_DIMENSIONS, DimensionMemberResolution
+from ledgerlingo.models import CodeResolutionDetail, QueryInterpretation, StructuredQuery
 from ledgerlingo.tracing import AgentTrace, TraceSink, TraceSinkError
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -41,6 +42,11 @@ QUERY_INTERPRETATION_SYSTEM_PROMPT = (
     "normalize the period, and resolve explicit dimension members. If company "
     "scope is omitted, use the company-scope tool and proceed only when exactly "
     "one company is returned. Use exact logical IDs and returned member values. "
+    "An explicit company name or code is not omitted company scope. Resolve each "
+    "explicit company, cost center, profit center, and tax code using the term "
+    "actually supplied for that dimension in the question. Never infer a name "
+    "from a list of codes or try an unrelated code. If a member is missing or "
+    "ambiguous, ask for its code. Do not repeat an identical successful lookup. "
     "Use only approved dimensions; use document_date only when explicitly asked. "
     "For grouped time series, set time_grain to month, quarter, or year as asked "
     "and use group_by only for approved dimensions. "
@@ -78,6 +84,117 @@ class AgentLoopLimitError(AgentError):
     """Raised when the model exceeds the configured tool-call limit."""
 
 
+class _InterpretationGuard:
+    def __init__(self, question: str) -> None:
+        self.question = question
+        self.resolved: dict[str, DimensionMemberResolution] = {}
+        self.sole_company: str | None = None
+
+    @staticmethod
+    def clarification(dimension_id: str) -> str:
+        label = dimension_id.replace("_", " ")
+        return QueryInterpretation(
+            kind="clarification",
+            clarification=(
+                f"Please resubmit your question with the {label} code you want to use."
+            ),
+        ).model_dump_json()
+
+    def before_tool(self, name: str, arguments: dict[str, object]) -> str | None:
+        if name != "resolve_dimension_member":
+            return None
+        dimension = arguments.get("dimension_id")
+        term = arguments.get("search_term")
+        if not isinstance(dimension, str) or dimension not in CODE_DIMENSIONS:
+            return None
+        if (
+            not isinstance(term, str)
+            or not term.strip()
+            or term.strip().casefold() not in self.question.casefold()
+        ):
+            return self.clarification(dimension)
+        return None
+
+    def after_tool(
+        self, name: str, arguments: dict[str, object], result: str
+    ) -> str | None:
+        if name == "resolve_company_scope":
+            try:
+                scope = json.loads(result)
+            except json.JSONDecodeError as error:
+                raise InvalidToolResultError("Invalid company scope result.") from error
+            if not isinstance(scope, dict) or scope.get("status") not in (
+                "resolved",
+                "missing",
+                "ambiguous",
+            ):
+                raise InvalidToolResultError("Invalid company scope result.")
+            if scope["status"] == "resolved":
+                member = scope.get("member")
+                if not isinstance(member, str) or not member.strip():
+                    raise InvalidToolResultError("Invalid company scope member.")
+                self.sole_company = member
+            return None
+        if name != "resolve_dimension_member":
+            return None
+        dimension = arguments.get("dimension_id")
+        term = arguments.get("search_term")
+        if not isinstance(dimension, str) or dimension not in CODE_DIMENSIONS:
+            return None
+        try:
+            resolution = DimensionMemberResolution.model_validate_json(result)
+        except ValidationError as error:
+            raise InvalidToolResultError("Invalid dimension lookup result.") from error
+        if resolution.dimension_id != dimension or resolution.query != term:
+            raise InvalidToolResultError("Dimension lookup result does not match request.")
+        if resolution.status != "resolved":
+            return self.clarification(dimension)
+        if (
+            not resolution.member
+            or not isinstance(term, str)
+            or term.strip().casefold() not in resolution.member.casefold()
+        ):
+            raise InvalidToolResultError("Dimension lookup returned an invalid member.")
+        self.resolved[dimension] = resolution
+        return None
+
+    def finish(self, content: str) -> str:
+        try:
+            interpretation = QueryInterpretation.model_validate_json(content)
+        except ValidationError:
+            return content
+        if interpretation.kind != "query" or interpretation.query is None:
+            return content
+        details: dict[str, CodeResolutionDetail] = {}
+        for dimension, value in interpretation.query.filters.items():
+            if dimension not in CODE_DIMENSIONS:
+                continue
+            resolution = self.resolved.get(dimension)
+            if resolution is not None:
+                if resolution.member == value:
+                    details[dimension] = CodeResolutionDetail(
+                        member=value,
+                        match_type=(
+                            "exact"
+                            if resolution.query.strip().casefold() == value.casefold()
+                            else "partial"
+                        ),
+                        search_term=resolution.query,
+                    )
+                    continue
+                return self.clarification(dimension)
+            if dimension == "company_code" and self.sole_company == value:
+                details[dimension] = CodeResolutionDetail(
+                    member=value, match_type="sole_company"
+                )
+                continue
+            return self.clarification(dimension)
+        query_payload = interpretation.query.model_dump()
+        query_payload["resolution_details"] = details
+        interpretation.query = StructuredQuery.model_validate(query_payload)
+        return interpretation.model_dump_json()
+
+
 async def interpret_query(
     question: str,
     settings: Settings,
@@ -95,6 +212,7 @@ async def interpret_query(
         discovery_tools,
         system_prompt=QUERY_INTERPRETATION_SYSTEM_PROMPT,
         trace_sink=trace_sink,
+        _interpretation_guard=_InterpretationGuard(question),
     )
     try:
         return QueryInterpretation.model_validate(json.loads(content))
@@ -140,6 +258,7 @@ async def run_agent(
     max_tool_calls: int = 5,
     max_model_turns: int = 6,
     trace_sink: TraceSink | None = None,
+    _interpretation_guard: _InterpretationGuard | None = None,
 ) -> str:
     """Run a bounded model/tool loop and optionally emit its execution trace."""
     if not question.strip():
@@ -230,6 +349,7 @@ async def run_agent(
             max_tool_calls=max_tool_calls,
             max_model_turns=max_model_turns,
             trace=trace,
+            interpretation_guard=_interpretation_guard,
         )
     except TraceSinkError:
         raise
@@ -255,6 +375,7 @@ async def _run_agent_loop(
     max_tool_calls: int,
     max_model_turns: int,
     trace: AgentTrace | None,
+    interpretation_guard: _InterpretationGuard | None,
 ) -> str:
     calls_used = 0
 
@@ -366,6 +487,12 @@ async def _run_agent_loop(
             calls_used += len(validated_calls)
 
             for call_id, name, arguments_json, arguments in validated_calls:
+                if interpretation_guard is not None:
+                    clarification = interpretation_guard.before_tool(name, arguments)
+                    if clarification is not None:
+                        if trace is not None:
+                            trace.completed(trace_turn, clarification)
+                        return clarification
                 tool = tools_by_name[name]
                 started_at = (
                     trace.tool_started(
@@ -417,10 +544,20 @@ async def _run_agent_loop(
                         result=result,
                         started_at=started_at,
                     )
+                if interpretation_guard is not None:
+                    clarification = interpretation_guard.after_tool(
+                        name, arguments, result
+                    )
+                    if clarification is not None:
+                        if trace is not None:
+                            trace.completed(trace_turn, clarification)
+                        return clarification
             continue
 
         content = getattr(message, "content", None)
         if isinstance(content, str) and content.strip():
+            if interpretation_guard is not None:
+                content = interpretation_guard.finish(content)
             if trace is not None:
                 trace.completed(trace_turn, content)
             return content

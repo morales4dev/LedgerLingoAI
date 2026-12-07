@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from decimal import Decimal
 from types import SimpleNamespace
@@ -11,7 +12,10 @@ from ledgerlingo.agent import (
     InvalidModelResponseError,
 )
 from ledgerlingo.client import ModelProviderError
+from ledgerlingo.dimension_lookup import DimensionMemberResolution
+from ledgerlingo.discovery_tools import create_discovery_tools
 from ledgerlingo.models import (
+    CodeResolutionDetail,
     FinancialResult,
     QueryInterpretation,
     QueryValidation,
@@ -42,9 +46,10 @@ def test_process_question_runs_pipeline_in_order(
         assert received_query == query
         return FinancialResult(amount=Decimal("68"))
 
-    def report(result):
+    def report(result, received_query):
         events.append("report")
         assert result == FinancialResult(amount=Decimal("68"))
+        assert received_query == query
         return "The result is 68."
 
     with (
@@ -66,6 +71,105 @@ def test_process_question_runs_pipeline_in_order(
 
     assert answer == "The result is 68."
     assert events == ["interpret", "validate", "calculate", "report"]
+
+
+def test_process_question_rejects_mutated_inconsistent_resolution(
+    valid_structured_query: StructuredQuery,
+) -> None:
+    query = valid_structured_query.model_copy(deep=True)
+    interpretation = QueryInterpretation(kind="query", query=query)
+    query.filters["company_code"] = "2000"
+    query.resolution_details["company_code"] = CodeResolutionDetail(
+        member="1000", match_type="exact", search_term="1000"
+    )
+    with (
+        patch(
+            "ledgerlingo.orchestrator.interpret_query",
+            new=AsyncMock(return_value=interpretation),
+        ),
+        patch("ledgerlingo.orchestrator.calculate") as calculate,
+        patch("ledgerlingo.orchestrator.report_result") as report,
+    ):
+        answer = asyncio.run(
+            process_question("Question?", SimpleNamespace(model_name="test-model"))
+        )
+    assert answer == PROCESSING_FAILURE_RESPONSE
+    calculate.assert_not_called()
+    report.assert_not_called()
+
+
+def test_process_question_reports_actual_discovery_results() -> None:
+    lookup = Mock()
+    lookup.company_code_candidates.return_value = ("2000",)
+    lookup.resolve_dimension_member.return_value = DimensionMemberResolution(
+        dimension_id="cost_center", query="1000", status="resolved", member="CC1000"
+    )
+
+    def completion(name: str, arguments: dict[str, str], call_id: str) -> object:
+        call = SimpleNamespace(
+            id=call_id,
+            function=SimpleNamespace(name=name, arguments=json.dumps(arguments)),
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[call], content=None))]
+        )
+
+    final = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    tool_calls=None,
+                    content=json.dumps(
+                        {
+                            "kind": "query",
+                            "query": {
+                                "metrics": ["gross_profit"],
+                                "period": {
+                                    "kind": "calendar_quarter",
+                                    "label": "Q1 2024",
+                                    "start_date": "2024-01-01",
+                                    "end_date_exclusive": "2024-04-01",
+                                },
+                                "group_by": [],
+                                "filters": {
+                                    "company_code": "2000",
+                                    "cost_center": "CC1000",
+                                },
+                                "time_grain": None,
+                            },
+                        }
+                    ),
+                )
+            )
+        ]
+    )
+    client = AsyncMock(
+        side_effect=[
+            completion("resolve_company_scope", {}, "scope"),
+            completion(
+                "resolve_dimension_member",
+                {"dimension_id": "cost_center", "search_term": "1000"},
+                "cost",
+            ),
+            final,
+        ]
+    )
+    with patch(
+        "ledgerlingo.agent.create_discovery_tools",
+        return_value=create_discovery_tools(dimension_lookup=lookup),
+    ):
+        answer = asyncio.run(
+            process_question(
+                "Gross profit for cost center 1000 in Q1 2024?",
+                SimpleNamespace(model_name="test-model"),
+                client,
+            )
+        )
+    assert "The result is 68." in answer
+    assert "cost center: CC1000" in answer
+    assert "partial match for '1000'" in answer
+    assert "sole company" in answer
+    assert "2024-04-01, end exclusive" in answer
 
 
 def test_process_question_emits_ordered_trace_for_agent_and_pipeline_stages(

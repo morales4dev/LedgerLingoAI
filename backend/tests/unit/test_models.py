@@ -59,6 +59,23 @@ def test_structured_query_rejects_unapproved_or_incomplete_fields(
         StructuredQuery.model_validate(payload)
 
 
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"company_code": {"member": "OTHER", "match_type": "exact", "search_term": "OTHER"}},
+        {"cost_center": {"member": "CC1000", "match_type": "sole_company"}},
+        {"company_code": {"member": "ACME", "match_type": "partial", "search_term": "XYZ"}},
+    ],
+)
+def test_query_rejects_inconsistent_resolution_details(
+    valid_structured_query: StructuredQuery, details: dict[str, object]
+) -> None:
+    payload = valid_structured_query.model_dump()
+    payload["resolution_details"] = details
+    with pytest.raises(ValidationError):
+        StructuredQuery.model_validate(payload)
+
+
 def test_query_interpretation_validates_all_three_outcome_shapes(
     valid_structured_query: StructuredQuery,
 ) -> None:

@@ -137,7 +137,7 @@ def create_discovery_tools(
         dimension_id: str,
         search_term: str,
     ) -> dict[str, object]:
-        """Resolve a member using an approved logical dimension identifier."""
+        """Resolve an explicitly requested member using its actual search term."""
         resolution = await asyncio.to_thread(
             loaded_dimension_lookup.resolve_dimension_member,
             dimension_id,
@@ -147,7 +147,7 @@ def create_discovery_tools(
 
     @function_tool
     async def resolve_company_scope() -> dict[str, object]:
-        """Resolve omitted company scope only when exactly one company exists."""
+        """Resolve omitted company scope only; never use for a named company."""
         candidates = await asyncio.to_thread(
             loaded_dimension_lookup.company_code_candidates
         )

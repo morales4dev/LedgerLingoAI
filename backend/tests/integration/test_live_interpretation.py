@@ -64,6 +64,6 @@ def test_live_provider_returns_expected_logical_fields() -> None:
         assert interpretation.kind == expected["kind"], case["id"]
         if expected["kind"] == "query":
             assert interpretation.query is not None
-            assert interpretation.query.model_dump(mode="json") == expected["query"], (
-                case["id"]
-            )
+            assert interpretation.query.model_dump(
+                mode="json", exclude={"resolution_details"}
+            ) == expected["query"], case["id"]

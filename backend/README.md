@@ -36,6 +36,10 @@ uv run --locked ledgerlingo interpret "What was gross profit for ACME in Q1 2024
 
 This command prints a JSON `query`, `clarification`, or `unsupported` outcome. Query JSON uses logical metric and dimension IDs and includes the normalized start-inclusive/end-exclusive period; the command does not produce a financial answer. The normal `ledgerlingo "question"` invocation remains the one-question/one-English-response path.
 
+Company, cost center, profit center, and tax code lookups use ledger codes, not a name-to-code mapping. An exact case-insensitive code match takes precedence; otherwise, one literal partial match is accepted. A unique partial match can still be the wrong code, so supplying the complete code is safer. Missing or ambiguous explicit matches return a clarification; resubmit the full question with the code because the MVP does not retain conversation history. If company is omitted, the sole ledger company can be selected; otherwise the user must specify one.
+
+The model still interprets natural language, so it can misidentify which dimension a term belongs to or incorrectly infer that company was omitted. Lookup checks cannot guarantee the user's intent. The normal result includes the final metric, normalized period, filters, grouping, and verified partial-match or sole-company details so users can inspect the interpretation. The MVP assumes the fiscal year begins in January and fiscal periods 1 through 12 correspond to January through December; this is an assumption, not a verification of source data. These assumptions do not add individual-date or monthly reporting-period parsing.
+
 On handled provider or runtime failures, the normal command writes a concise diagnostic hint to stderr while keeping the user-facing response unchanged. Add `--debug` to either command to print the full exception traceback:
 
 ```bash
@@ -68,7 +72,7 @@ Provider APIs do not expose complete hidden chain-of-thought through this trace.
 
 Treat stderr captures and trace files as sensitive: model-visible messages and tool observations can contain the question and business data, and provider-supplied summaries or error details may also be present. Trace output is not automatically redacted. Do not share or retain it outside approved handling practices.
 
-The current validator is a stub that always returns valid, and the calculator is a stub that always returns `68`. These results are demonstrative and are not calculated from journal entries. The interpreter can use the logical catalog, normalized calendar, and bounded read-only dimension-member lookups, but it does not retrieve journal entries or calculation results. Clarification, unsupported, and safe processing-failure outcomes are returned without waiting for another input. The validator is not exposed as an agent tool.
+The current validator checks structured-query consistency, including resolution evidence, but is otherwise a stub; the calculator is a stub that always returns `68`. These results are demonstrative and are not calculated from journal entries. The interpreter can use the logical catalog, normalized calendar, and bounded read-only dimension-member lookups, but it does not retrieve journal entries or calculation results. Clarification, unsupported, and safe processing-failure outcomes are returned without waiting for another input. The validator is not exposed as an agent tool.
 
 The lower-level agent loop can still dispatch explicit `@function_tool`-decorated functions, validates their arguments, and bounds tool iterations. Runner-managed approvals, guardrails, dynamic enablement, tool timeouts, and deferred loading are not supported.
 

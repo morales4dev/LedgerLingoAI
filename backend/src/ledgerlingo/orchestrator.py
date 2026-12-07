@@ -109,7 +109,7 @@ async def process_question(
         result = calculate(query)
         if trace is not None:
             trace.emit("pipeline.stage", stage="calculation", outcome="completed")
-        response = report_result(result)
+        response = report_result(result, query)
         if trace is not None:
             trace.emit("pipeline.stage", stage="reporting", outcome="completed")
             trace.emit("pipeline.completed", outcome="reported")
