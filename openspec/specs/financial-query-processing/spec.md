@@ -81,6 +81,14 @@ The query interpreter SHALL represent every supported MVP metric using its stabl
 - **WHEN** a caller asks for a supported aggregate or metric across months, quarters, or years
 - **THEN** the structured query requests grouping by those configured periods without requesting period-over-period changes
 
+#### Scenario: Resolve a natural-language metric through the catalog
+- **WHEN** a caller requests a supported metric by name, such as “gross profit”
+- **THEN** the interpreter discovers it through the logical catalog and uses the exact returned metric ID in the structured query
+
+#### Scenario: Reject an unknown metric ID
+- **WHEN** the model proposes a metric ID that is not present in the supported metric catalog
+- **THEN** the interpreter does not return an executable structured query containing that ID
+
 ### Requirement: Restrict query dimensions to approved physical-model dimension roles
 The interpreter SHALL expose only physical-model fields marked `dimension` or `time_dimension` as query dimensions. It SHALL NOT promote other physical attributes into dimensions.
 
@@ -102,6 +110,14 @@ The interpreter SHALL resolve requested dimension members through a read-only lo
 #### Scenario: A dimension member is ambiguous or unavailable
 - **WHEN** a caller's term matches multiple members or no member of an approved dimension
 - **THEN** the interpreter returns a clarification outcome rather than guessing a value
+
+#### Scenario: A financial metric is not resolved as a dimension member
+- **WHEN** a caller requests a financial metric such as “gross profit”
+- **THEN** the interpreter uses logical catalog discovery for the metric and does not send the metric name or catalog category to dimension-member resolution
+
+#### Scenario: An unapproved dimension identifier is requested
+- **WHEN** the model requests a dimension-member lookup using an identifier outside the approved dimensions
+- **THEN** the interpreter does not execute the lookup and returns a safe clarification outcome
 
 ### Requirement: Resolve reporting periods using configured calendar rules
 The interpreter SHALL normalize calendar quarters and fiscal years using versioned, configurable calendar rules and SHALL resolve “last quarter” as the most recently completed calendar quarter.

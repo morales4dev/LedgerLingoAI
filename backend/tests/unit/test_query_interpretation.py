@@ -9,7 +9,7 @@ import pytest
 from ledgerlingo.agent import InvalidModelResponseError, interpret_query
 from ledgerlingo.calendar import load_calendar_config
 from ledgerlingo.discovery_tools import create_discovery_tools
-from ledgerlingo.dimension_lookup import DimensionMemberResolution
+from ledgerlingo.dimension_lookup import DimensionLookupError, DimensionMemberResolution
 
 def _client(content: str) -> AsyncMock:
     return AsyncMock(return_value=_completion(content=content))
@@ -61,6 +61,39 @@ def test_interpret_query_rejects_unverified_model_json() -> None:
         "resolve_dimension_member",
         "resolve_company_scope",
     }
+
+
+def test_interpretation_guidance_distinguishes_metrics_and_dimension_members() -> None:
+    client = _client(
+        '{"kind":"clarification","clarification":"Which metric do you mean?"}'
+    )
+
+    asyncio.run(
+        interpret_query("Show a metric.", SimpleNamespace(model_name="test-model"), client)
+    )
+
+    request = client.call_args.kwargs
+    prompt = request["messages"][0]["content"].lower()
+    descriptions = {
+        tool["function"]["name"]: tool["function"]["description"].lower()
+        for tool in request["tools"]
+    }
+    assert "search_analytics_catalog" in prompt
+    assert "resolve_dimension_member" in prompt
+    assert "returned metric" in prompt
+    assert "base concepts" in descriptions["search_analytics_catalog"]
+    assert "metric" in descriptions["search_analytics_catalog"]
+    assert "approved dimension" in descriptions["resolve_dimension_member"]
+    assert "not" in descriptions["resolve_dimension_member"]
+    assert "metric" in descriptions["resolve_dimension_member"]
+    assert "dimension definitions" in prompt
+    assert "company_code" in prompt
+    assert "1000" in prompt
+    assert "dimension definitions" in descriptions["search_analytics_catalog"]
+    assert "company_code" in descriptions["search_analytics_catalog"]
+    assert "member values" in descriptions["search_analytics_catalog"]
+    assert "company_code" in descriptions["resolve_dimension_member"]
+    assert "1000" in descriptions["resolve_dimension_member"]
 
 
 def test_interpret_query_uses_discovery_tools_for_supported_query() -> None:
@@ -116,6 +149,46 @@ def test_interpret_query_uses_discovery_tools_for_supported_query() -> None:
     )
     assert client.await_count == 4
     dimension_lookup.company_code_candidates.assert_called_once_with()
+
+
+@pytest.mark.parametrize("dimension_id", ["metrics", "unknown_dimension"])
+def test_unapproved_dimension_is_clarified_without_lookup(dimension_id: str) -> None:
+    lookup = Mock()
+    lookup.resolve_dimension_member.side_effect = DimensionLookupError(
+        "Unsupported dimension identifier."
+    )
+    client = AsyncMock(
+        return_value=_completion(
+            tool_calls=[
+                _tool_call("resolve_reporting_period", {"period": "Q1 2024"}, "period"),
+                _tool_call(
+                    "resolve_dimension_member",
+                    {"dimension_id": dimension_id, "search_term": "gross profit"},
+                    "metric",
+                ),
+                _tool_call(
+                    "resolve_dimension_member",
+                    {"dimension_id": "company_code", "search_term": "1000"},
+                    "company",
+                ),
+            ]
+        )
+    )
+
+    outcome = asyncio.run(
+        interpret_query(
+            "What was gross profit for company 1000 in Q1 2024?",
+            SimpleNamespace(model_name="test-model"),
+            client,
+            create_discovery_tools(dimension_lookup=lookup),
+        )
+    )
+
+    assert outcome.kind == "clarification"
+    assert outcome.clarification
+    assert "metrics code" not in outcome.clarification.lower()
+    lookup.resolve_dimension_member.assert_not_called()
+    assert client.await_count == 1
 
 
 def test_interpret_query_clarifies_ambiguous_dimension_lookup() -> None:
@@ -281,6 +354,41 @@ def test_model_cannot_return_filter_without_lookup_evidence() -> None:
         )
     )
     assert outcome.kind == "clarification"
+
+
+def test_model_cannot_return_unknown_metric_id() -> None:
+    lookup = Mock()
+    lookup.resolve_dimension_member.return_value = DimensionMemberResolution(
+        dimension_id="company_code", query="1000", status="resolved", member="1000"
+    )
+    client = AsyncMock(
+        side_effect=[
+            _tool_completion(
+                "resolve_dimension_member",
+                {"dimension_id": "company_code", "search_term": "1000"},
+                "company",
+            ),
+            _completion(
+                '{"kind":"query","query":{"metrics":["metrics"],'
+                '"period":{"kind":"calendar_quarter","label":"Q1 2024",'
+                '"start_date":"2024-01-01","end_date_exclusive":"2024-04-01"},'
+                '"group_by":[],"filters":{"company_code":"1000"},'
+                '"time_grain":null}}'
+            ),
+        ]
+    )
+
+    with pytest.raises(InvalidModelResponseError):
+        asyncio.run(
+            interpret_query(
+                "What was gross profit for company 1000 in Q1 2024?",
+                SimpleNamespace(model_name="test-model"),
+                client,
+                create_discovery_tools(dimension_lookup=lookup),
+            )
+        )
+
+    lookup.resolve_dimension_member.assert_called_once_with("company_code", "1000")
 
 
 def test_grounded_explicit_company_code_can_resolve() -> None:

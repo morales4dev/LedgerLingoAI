@@ -102,7 +102,13 @@ def create_discovery_tools(
 
     @function_tool
     async def search_analytics_catalog(search_term: str) -> dict[str, object]:
-        """Find supported metrics, logical base concepts, or approved dimensions."""
+        """Find financial metrics, logical base concepts, or dimension definitions.
+
+        Search names such as "gross profit" for the metric ID gross_profit or
+        "company" for the approved dimension ID company_code. This catalog does
+        not resolve member values such as company 1000. Use returned metric IDs
+        for the query; do not invent metric IDs.
+        """
         return {
             "matches": _catalog_search_results(loaded_catalog, search_term),
             "max_results": MAX_CATALOG_RESULTS,
@@ -137,7 +143,12 @@ def create_discovery_tools(
         dimension_id: str,
         search_term: str,
     ) -> dict[str, object]:
-        """Resolve an explicitly requested member using its actual search term."""
+        """Resolve an explicit member value of an approved dimension.
+
+        For company 1000, use dimension_id company_code and search_term "1000".
+        Use the term supplied in the question. Do not use this tool to find
+        metric or dimension definitions or catalog categories such as metrics.
+        """
         resolution = await asyncio.to_thread(
             loaded_dimension_lookup.resolve_dimension_member,
             dimension_id,

@@ -16,6 +16,7 @@ from openai.types.chat import (
 )
 from pydantic import BaseModel, ValidationError
 
+from ledgerlingo.analytics_catalog import APPROVED_DIMENSION_IDS
 from ledgerlingo.client import CompletionCall, complete_model
 from ledgerlingo.config import Settings
 from ledgerlingo.discovery_tools import create_discovery_tools
@@ -38,8 +39,14 @@ PROCESSING_FAILURE_RESPONSE = (
 
 QUERY_INTERPRETATION_SYSTEM_PROMPT = (
     "Interpret one financial question in English using the registered discovery "
-    "tools. Search the logical catalog for requested metrics and dimensions, "
-    "normalize the period, and resolve explicit dimension members. If company "
+    "tools. Use search_analytics_catalog for financial metric, base concept, "
+    "and dimension definitions, not member values: for example, search "
+    "'gross profit' to find gross_profit or 'company' to find company_code. "
+    "Put only exact returned metric IDs in metrics; do not invent metric IDs. "
+    "Use resolve_dimension_member only for an approved dimension ID and its "
+    "explicitly requested member value: for example, for company 1000 use "
+    "dimension_id company_code and search_term '1000'. Never use it for a "
+    "metric or catalog category such as metrics. Normalize the period. If company "
     "scope is omitted, use the company-scope tool and proceed only when exactly "
     "one company is returned. Use exact logical IDs and returned member values. "
     "An explicit company name or code is not omitted company scope. Resolve each "
@@ -105,7 +112,15 @@ class _InterpretationGuard:
             return None
         dimension = arguments.get("dimension_id")
         term = arguments.get("search_term")
-        if not isinstance(dimension, str) or dimension not in CODE_DIMENSIONS:
+        if not isinstance(dimension, str) or dimension not in APPROVED_DIMENSION_IDS:
+            return QueryInterpretation(
+                kind="clarification",
+                clarification=(
+                    "I could not identify the requested dimension safely. "
+                    "Please clarify the metric and any dimension filters."
+                ),
+            ).model_dump_json()
+        if dimension not in CODE_DIMENSIONS:
             return None
         if (
             not isinstance(term, str)
